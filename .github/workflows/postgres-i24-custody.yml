@@ -1,0 +1,199 @@
+name: I.2.4 PostgreSQL custody
+
+on:
+  workflow_dispatch:
+    inputs:
+      approved_sha:
+        description: Full SHA of this workflow commit approved for this single run
+        required: true
+        type: string
+      budget_confirmed:
+        description: Confirm zero additional cost and hard stop before dispatch
+        required: true
+        default: false
+        type: boolean
+      private_package_confirmed:
+        description: Confirm the new GHCR package must remain private
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: postgres-i23-qualification
+  cancel-in-progress: false
+
+jobs:
+  qualify-and-custody:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check one-time approval and zero-cost guard
+        env:
+          APPROVED_SHA: ${{ inputs.approved_sha }}
+          BUDGET_CONFIRMED: ${{ inputs.budget_confirmed }}
+          PRIVATE_PACKAGE_CONFIRMED: ${{ inputs.private_package_confirmed }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]]
+          [[ "$APPROVED_SHA" =~ ^[0-9a-f]{40}$ && "$APPROVED_SHA" == "$GITHUB_SHA" ]]
+          [[ "$BUDGET_CONFIRMED" == true && "$PRIVATE_PACKAGE_CONFIRMED" == true ]]
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Bind the four qualification inputs to R2
+        env:
+          SOURCE_SHA: 6dfec84376e2e092591149f4f4fba6589bcf20e6
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse "$SOURCE_SHA:.github/scripts/postgres-i23/Dockerfile")" == "$(git hash-object .github/scripts/postgres-i23/Dockerfile)" ]]
+          [[ "$(git rev-parse "$SOURCE_SHA:.github/scripts/postgres-i23/qualify.sh")" == "$(git hash-object .github/scripts/postgres-i23/qualify.sh)" ]]
+          [[ "$(git rev-parse "$SOURCE_SHA:.github/scripts/postgres-i23/verify.py")" == "$(git hash-object .github/scripts/postgres-i23/verify.py)" ]]
+          [[ "$(git rev-parse "$SOURCE_SHA:.github/workflows/postgres-i23.yml")" == "$(git hash-object .github/workflows/postgres-i23.yml)" ]]
+      - name: Rebuild and qualify the exact R2 candidate
+        id: qualify
+        run: timeout --kill-after=15s 25m bash .github/scripts/postgres-i23/qualify.sh
+      - name: Require R2 manifest and current security gate
+        id: exact
+        run: |
+          set -euo pipefail
+          expected=sha256:d8e2aab6dc9d5c460381449931d54acaf88224ad10093bd1b83d809e47c5f7e1
+          actual=$(cat "$RUNNER_TEMP/postgres-i23-evidence/manifest-digest.txt")
+          [[ "$actual" == "$expected" ]]
+          jq -e --arg d "$expected" '.manifest_digest == $d and .high == 0 and .critical == 0 and .trivy_exit == 0' "$RUNNER_TEMP/postgres-i23-evidence/qualification.json" >/dev/null
+          mapfile -t layouts < <(find "$RUNNER_TEMP" -maxdepth 4 -type f -path '*/oci/index.json' -printf '%h\n')
+          [[ ${#layouts[@]} -eq 1 ]]
+          printf 'layout=%s\n' "${layouts[0]}" >> "$GITHUB_OUTPUT"
+      - name: Install pinned and attested ORAS
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/oras_1.5.0_linux_amd64.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 120 \
+            --output "$archive" https://github.com/oras-project/oras/releases/download/v1.5.0/oras_1.5.0_linux_amd64.tar.gz
+          printf '%s  %s\n' a3f9600ede822fa0eacc1160cb27243c1253f62cf2ddada7bebe203c551e6bb6 "$archive" | sha256sum -c -
+          gh attestation verify "$archive" --repo oras-project/oras
+          tar -xzf "$archive" -C "$RUNNER_TEMP" oras
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Verify new-package privacy policy and effective registry write access
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_USER: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          umask 077
+          package=ovinoapp-devsecops-postgres
+          gh api --paginate --slurp 'users/Samy-sosa/packages?package_type=container&per_page=100' > "$RUNNER_TEMP/packages.json"
+          jq -e --arg n "$package" 'type=="array" and length>0 and all(.[]; type=="array") and ([.[][] | select((.name|ascii_downcase)==($n|ascii_downcase))]|length==0)' "$RUNNER_TEMP/packages.json" >/dev/null
+          echo 'Package name absent from accessible inventory; first GHCR publication defaults to private.'
+          # Prove push authorization without uploading any image bytes or publishing a manifest.
+          python3 - <<'PY'
+          import base64, json, os, pathlib, urllib.request, urllib.parse
+          from urllib.error import HTTPError
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+          opener = urllib.request.build_opener(NoRedirect())
+          name = "samy-sosa/ovinoapp-devsecops-postgres"
+          scope = urllib.parse.urlencode({"service":"ghcr.io", "scope":f"repository:{name}:pull,push"})
+          basic = base64.b64encode((os.environ["GH_USER"]+":"+os.environ["GH_TOKEN"]).encode()).decode()
+          def request(url, method, headers, data=None):
+              try:
+                  return opener.open(urllib.request.Request(url, data=data, headers=headers, method=method), timeout=30)
+              except HTTPError as exc:
+                  raise SystemExit(f"GHCR {method} preflight failed: HTTP {exc.code}") from None
+          with request("https://ghcr.io/token?"+scope, "GET", {"Authorization":"Basic "+basic}) as r:
+              token = json.load(r)["token"]
+          headers = {"Authorization":"Bearer "+token}
+          endpoint = f"https://ghcr.io/v2/{name}/blobs/uploads/"
+          with request(endpoint, "POST", headers, b"") as r:
+              if r.status != 202:
+                  raise SystemExit("GHCR did not authorize an empty upload session")
+              location = urllib.parse.urljoin(endpoint, r.headers["Location"])
+          parsed = urllib.parse.urlparse(location)
+          if parsed.scheme != "https" or parsed.netloc != "ghcr.io" or not parsed.path.startswith(f"/v2/{name}/blobs/uploads/"):
+              raise SystemExit("Unexpected GHCR upload cancellation endpoint")
+          with request(location, "DELETE", headers) as r:
+              if r.status != 204:
+                  raise SystemExit("GHCR empty upload cancellation not confirmed")
+          print("GHCR write authorization verified; empty upload cancelled; no image bytes sent")
+          evidence = pathlib.Path(os.environ["RUNNER_TEMP"])/"postgres-i23-evidence"
+          (evidence/"registry-preflight.json").write_text(json.dumps({"new_package_inventory_check":True,"initial_visibility_policy":"private","empty_upload_http":202,"cancel_http":204,"image_bytes_sent":0})+"\n")
+          PY
+      - name: Publish exact qualified manifest and recover it for verification
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_USER: ${{ github.actor }}
+          QUALIFIED_LAYOUT: ${{ steps.exact.outputs.layout }}
+        run: |
+          set -euo pipefail
+          umask 077
+          path="users/Samy-sosa/packages/container/ovinoapp-devsecops-postgres"
+          auth_dir=$(mktemp -d "$RUNNER_TEMP/registry-auth.XXXXXX")
+          trap 'rm -rf "$auth_dir"' EXIT
+          auth="$auth_dir/config.json"
+          registry=ghcr.io/samy-sosa/ovinoapp-devsecops-postgres
+          digest=sha256:d8e2aab6dc9d5c460381449931d54acaf88224ad10093bd1b83d809e47c5f7e1
+          tag=i23-d8e2aab6dc9d5c46
+          evidence="$RUNNER_TEMP/postgres-i23-evidence"
+          printf '%s' "$GH_TOKEN" | oras login --registry-config "$auth" --username "$GH_USER" --password-stdin ghcr.io
+          oras cp --concurrency 1 --from-oci-layout --to-registry-config "$auth" "$QUALIFIED_LAYOUT@$digest" "$registry:$tag"
+          gh api --method GET "$path" > "$auth_dir/package.json"
+          jq -e '.visibility == "private" and (.name|ascii_downcase)=="ovinoapp-devsecops-postgres"' "$auth_dir/package.json" >/dev/null
+          jq '{id,name,visibility,package_type}' "$auth_dir/package.json" > "$evidence/package.json"
+          oras manifest fetch --registry-config "$auth" --output "$RUNNER_TEMP/registry-manifest.json" "$registry@$digest"
+          oras manifest fetch --registry-config "$auth" --output "$RUNNER_TEMP/registry-tag.json" "$registry:$tag"
+          printf '%s  %s\n' "${digest#sha256:}" "$RUNNER_TEMP/registry-manifest.json" | sha256sum -c -
+          cmp "$RUNNER_TEMP/registry-manifest.json" "$RUNNER_TEMP/registry-tag.json"
+          recovered="$RUNNER_TEMP/recovered-oci"
+          oras cp --concurrency 1 --to-oci-layout --from-registry-config "$auth" "$registry@$digest" "$recovered:verified"
+          gosu="$(dirname "$QUALIFIED_LAYOUT")/context/gosu"
+          test -s "$gosu"
+          recovery="$evidence/recovery"
+          mkdir "$recovery"
+          cp "$evidence"/{base-manifest.json,base-config.json,build-metadata.json} "$recovery/"
+          python3 .github/scripts/postgres-i23/verify.py oci "$recovered" "$recovery" "$gosu"
+          rm "$recovery"/{base-manifest.json,base-config.json,build-metadata.json}
+          python3 - "$evidence" <<'PY'
+          import hashlib, json, pathlib, sys
+          p=pathlib.Path(sys.argv[1]); d='sha256:d8e2aab6dc9d5c460381449931d54acaf88224ad10093bd1b83d809e47c5f7e1'
+          q=json.loads((p/'qualification.json').read_text())
+          i=json.loads((p/'oci-integrity.json').read_text())
+          r=json.loads((p/'recovery'/'oci-integrity.json').read_text())
+          assert q['manifest_digest']==d and q['high']==0 and q['critical']==0 and q['trivy_exit']==0
+          assert i['manifest_digest']==r['manifest_digest']==d
+          assert {k:v for k,v in i.items() if k!='index_digest'}=={k:v for k,v in r.items() if k!='index_digest'}
+          package=json.loads((p/'package.json').read_text())
+          (p/'registry.json').write_text(json.dumps({'registry':'ghcr.io/samy-sosa/ovinoapp-devsecops-postgres','tag':'i23-d8e2aab6dc9d5c46','manifest_digest':d,'manifest_sha256':hashlib.sha256((p.parent/'registry-manifest.json').read_bytes()).hexdigest(),'package_id':package['id'],'visibility':package['visibility'],'recovery_verified':True},sort_keys=True)+'\n')
+          PY
+      - name: Bound public-safe qualification evidence
+        id: evidence
+        if: (success() || failure()) && (steps.qualify.outcome == 'success' || steps.qualify.outcome == 'failure')
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/postgres-i23-evidence"
+          test -s "$evidence/status.txt"
+          size=$(du -sb "$evidence" | cut -f1)
+          [[ "$size" -le 10485760 ]]
+      - name: Upload public-safe evidence
+        if: (success() || failure()) && steps.evidence.outcome == 'success'
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: postgres-i23-${{ github.run_id }}
+          path: ${{ runner.temp }}/postgres-i23-evidence/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 6

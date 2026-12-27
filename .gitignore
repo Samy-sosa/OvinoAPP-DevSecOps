@@ -12,3 +12,8 @@
 !/.github/scripts/postgres-i23/Dockerfile
 !/.github/scripts/postgres-i23/qualify.sh
 !/.github/scripts/postgres-i23/verify.py
+
+!/.github/workflows/postgres-i24-custody.yml
+!/.github/workflows/postgres-i24-operations.yml
+!/.github/scripts/postgres-i24/
+!/.github/scripts/postgres-i24/operate.sh
