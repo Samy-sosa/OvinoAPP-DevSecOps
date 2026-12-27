@@ -7,6 +7,10 @@ on:
         description: Full SHA of this workflow commit approved for this single run
         required: true
         type: string
+      approved_digest:
+        description: Exact private manifest approved after successful custody and private historical comparison
+        required: true
+        type: string
       qualification_run_id:
         description: Successful I.2.4 custody Run ID
         required: true
@@ -51,6 +55,7 @@ jobs:
       - name: Check one-time approval and provenance inputs
         env:
           APPROVED_SHA: ${{ inputs.approved_sha }}
+          APPROVED_DIGEST: ${{ inputs.approved_digest }}
           RUN_ID: ${{ inputs.qualification_run_id }}
           QUALIFICATION_SHA: ${{ inputs.qualification_sha }}
           ARTIFACT_ID: ${{ inputs.qualification_artifact_id }}
@@ -60,6 +65,7 @@ jobs:
         run: |
           [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]]
           [[ "$APPROVED_SHA" =~ ^[0-9a-f]{40}$ && "$APPROVED_SHA" == "$GITHUB_SHA" ]]
+          [[ "$APPROVED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
           [[ "$QUALIFICATION_SHA" =~ ^[0-9a-f]{40}$ && "$RUN_ID" =~ ^[0-9]+$ && "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
           [[ "$ARTIFACT_SHA256" =~ ^[0-9a-f]{64}$ && "$BUDGET_CONFIRMED" == true && "$GITHUB_RUN_ATTEMPT" == 1 ]]
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -78,7 +84,7 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" > "$RUNNER_TEMP/source-run.json"
           jq -e --arg s "$QUALIFICATION_SHA" '.event=="workflow_dispatch" and .status=="completed" and .conclusion=="success" and .head_sha==$s and .run_attempt==1 and (.path|startswith(".github/workflows/postgres-i24-custody.yml"))' "$RUNNER_TEMP/source-run.json" >/dev/null
           gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" > "$RUNNER_TEMP/source-artifact.json"
-          jq -e --arg n "postgres-i23-$RUN_ID" --arg h "sha256:$ARTIFACT_SHA256" '.name==$n and .expired==false and .digest==$h and .size_in_bytes<=10485760' "$RUNNER_TEMP/source-artifact.json" >/dev/null
+          jq -e --arg n "postgres-i23-$RUN_ID" --arg h "sha256:$ARTIFACT_SHA256" --argjson run "$RUN_ID" '.name==$n and .workflow_run.id==$run and .expired==false and .digest==$h and .size_in_bytes<=10485760' "$RUNNER_TEMP/source-artifact.json" >/dev/null
       - name: Download exact custody evidence
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -87,23 +93,27 @@ jobs:
           run-id: ${{ inputs.qualification_run_id }}
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/qualification-evidence
-      - name: Enforce digest, SBOM, Trivy gate and current database
+      - name: Verify exact recovered candidate and current gate
+        id: candidate
         env:
           QUALIFICATION_SHA: ${{ inputs.qualification_sha }}
+          RUN_ID: ${{ inputs.qualification_run_id }}
+          APPROVED_DIGEST: ${{ inputs.approved_digest }}
         run: |
           set -euo pipefail
           e="$RUNNER_TEMP/qualification-evidence"
-          [[ "$(cat "$e/manifest-digest.txt")" == sha256:d8e2aab6dc9d5c460381449931d54acaf88224ad10093bd1b83d809e47c5f7e1 ]]
           grep -Fx "commit=$QUALIFICATION_SHA" "$e/runner.txt"
-          python3 .github/scripts/postgres-i23/verify.py report "$e" sha256:d8e2aab6dc9d5c460381449931d54acaf88224ad10093bd1b83d809e47c5f7e1 0
-          jq -e '.manifest_digest=="sha256:d8e2aab6dc9d5c460381449931d54acaf88224ad10093bd1b83d809e47c5f7e1" and .high==0 and .critical==0' "$e/qualification.json" >/dev/null
+          config=$(python3 .github/scripts/postgres-i24/custody.py consume "$e" "$APPROVED_DIGEST" "$QUALIFICATION_SHA" "$RUN_ID")
+          [[ "$config" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'digest=%s\nconfig=%s\n' "$APPROVED_DIGEST" "$config" >> "$GITHUB_OUTPUT"
       - name: Confirm the package is private before pull
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           gh api users/Samy-sosa/packages/container/ovinoapp-devsecops-postgres > "$RUNNER_TEMP/package.json"
-          jq -e '.visibility == "private"' "$RUNNER_TEMP/package.json" >/dev/null
+          package_id=$(jq -er '.package_id' "$RUNNER_TEMP/qualification-evidence/registry.json")
+          jq -e --argjson id "$package_id" '.visibility == "private" and .id==$id' "$RUNNER_TEMP/package.json" >/dev/null
       - name: Authenticate for the exact private GHCR package
         env:
           GH_TOKEN: ${{ github.token }}
@@ -117,16 +127,20 @@ jobs:
           echo "DOCKER_CONFIG=$DOCKER_CONFIG" >> "$GITHUB_ENV"
       - name: Run exact-digest PostgreSQL, identity, permission, persistence and TLS checks
         env:
-          GH_TOKEN: ${{ github.token }}
+          APPROVED_DIGEST: ${{ steps.candidate.outputs.digest }}
+          APPROVED_CONFIG: ${{ steps.candidate.outputs.config }}
         run: timeout --kill-after=15s 25m bash .github/scripts/postgres-i24/operate.sh
       - name: Bound synthetic evidence
-        if: always()
+        id: evidence
+        if: success() || failure()
         run: |
           set -euo pipefail
           e="$RUNNER_TEMP/postgres-i24-evidence"
-          if [[ -d "$e" ]]; then size=$(du -sb "$e" | cut -f1); [[ "$size" -le 10485760 ]]; fi
+          test -s "$e/status.txt"
+          size=$(du -sb "$e" | cut -f1)
+          [[ "$size" -le 10485760 ]]
       - name: Upload sanitized operational evidence
-        if: always() && hashFiles(format('{0}/postgres-i24-evidence/status.txt', runner.temp)) != ''
+        if: (success() || failure()) && steps.evidence.outcome == 'success'
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: postgres-i24-${{ github.run_id }}

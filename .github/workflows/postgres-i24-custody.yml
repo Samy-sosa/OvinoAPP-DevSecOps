@@ -12,6 +12,16 @@ on:
         required: true
         default: false
         type: boolean
+      promotion_confirmed:
+        description: Approve custody of the candidate produced by this run only if all gates pass
+        required: true
+        default: false
+        type: boolean
+      historical_baseline_confirmed:
+        description: Confirm the private historical inventory has been verified for the zero HIGH/CRITICAL gate
+        required: true
+        default: false
+        type: boolean
       private_package_confirmed:
         description: Confirm the new GHCR package must remain private
         required: true
@@ -40,12 +50,14 @@ jobs:
         env:
           APPROVED_SHA: ${{ inputs.approved_sha }}
           BUDGET_CONFIRMED: ${{ inputs.budget_confirmed }}
+          PROMOTION_CONFIRMED: ${{ inputs.promotion_confirmed }}
+          HISTORICAL_BASELINE_CONFIRMED: ${{ inputs.historical_baseline_confirmed }}
           PRIVATE_PACKAGE_CONFIRMED: ${{ inputs.private_package_confirmed }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]]
           [[ "$APPROVED_SHA" =~ ^[0-9a-f]{40}$ && "$APPROVED_SHA" == "$GITHUB_SHA" ]]
-          [[ "$BUDGET_CONFIRMED" == true && "$PRIVATE_PACKAGE_CONFIRMED" == true ]]
+          [[ "$BUDGET_CONFIRMED" == true && "$PRIVATE_PACKAGE_CONFIRMED" == true && "$PROMOTION_CONFIRMED" == true && "$HISTORICAL_BASELINE_CONFIRMED" == true ]]
           [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -61,20 +73,22 @@ jobs:
           [[ "$(git rev-parse "$SOURCE_SHA:.github/scripts/postgres-i23/qualify.sh")" == "$(git hash-object .github/scripts/postgres-i23/qualify.sh)" ]]
           [[ "$(git rev-parse "$SOURCE_SHA:.github/scripts/postgres-i23/verify.py")" == "$(git hash-object .github/scripts/postgres-i23/verify.py)" ]]
           [[ "$(git rev-parse "$SOURCE_SHA:.github/workflows/postgres-i23.yml")" == "$(git hash-object .github/workflows/postgres-i23.yml)" ]]
-      - name: Rebuild and qualify the exact R2 candidate
+      - name: Build and qualify the candidate from pinned R2 inputs
         id: qualify
         run: timeout --kill-after=15s 25m bash .github/scripts/postgres-i23/qualify.sh
-      - name: Require R2 manifest and current security gate
+      - name: Bind the qualified OCI manifest to Trivy and SBOM evidence
         id: exact
         run: |
           set -euo pipefail
-          expected=sha256:d8e2aab6dc9d5c460381449931d54acaf88224ad10093bd1b83d809e47c5f7e1
-          actual=$(cat "$RUNNER_TEMP/postgres-i23-evidence/manifest-digest.txt")
-          [[ "$actual" == "$expected" ]]
-          jq -e --arg d "$expected" '.manifest_digest == $d and .high == 0 and .critical == 0 and .trivy_exit == 0' "$RUNNER_TEMP/postgres-i23-evidence/qualification.json" >/dev/null
+          evidence="$RUNNER_TEMP/postgres-i23-evidence"
           mapfile -t layouts < <(find "$RUNNER_TEMP" -maxdepth 4 -type f -path '*/oci/index.json' -printf '%h\n')
           [[ ${#layouts[@]} -eq 1 ]]
-          printf 'layout=%s\n' "${layouts[0]}" >> "$GITHUB_OUTPUT"
+          digest=$(python3 .github/scripts/postgres-i24/custody.py bind "${layouts[0]}" "$evidence")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          size=$(du -sb "$evidence" | cut -f1)
+          [[ "$size" -le 10485760 ]]
+          printf 'layout=%s\ndigest=%s\n' "${layouts[0]}" "$digest" >> "$GITHUB_OUTPUT"
+          jq '{manifest_digest,config_digest,historical_r2_match,exact_reproducibility}' "$evidence/candidate.json"
       - name: Install pinned and attested ORAS
         env:
           GH_TOKEN: ${{ github.token }}
@@ -138,6 +152,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_USER: ${{ github.actor }}
           QUALIFIED_LAYOUT: ${{ steps.exact.outputs.layout }}
+          QUALIFIED_DIGEST: ${{ steps.exact.outputs.digest }}
         run: |
           set -euo pipefail
           umask 077
@@ -146,9 +161,11 @@ jobs:
           trap 'rm -rf "$auth_dir"' EXIT
           auth="$auth_dir/config.json"
           registry=ghcr.io/samy-sosa/ovinoapp-devsecops-postgres
-          digest=sha256:d8e2aab6dc9d5c460381449931d54acaf88224ad10093bd1b83d809e47c5f7e1
-          tag=i23-d8e2aab6dc9d5c46
           evidence="$RUNNER_TEMP/postgres-i23-evidence"
+          digest=$(python3 .github/scripts/postgres-i24/custody.py before-publish "$QUALIFIED_LAYOUT" "$evidence")
+          [[ "$digest" == "$QUALIFIED_DIGEST" && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          tag="i24-${digest#sha256:}"
+          jq -e '.new_package_inventory_check==true and .initial_visibility_policy=="private" and .empty_upload_http==202 and .cancel_http==204 and .image_bytes_sent==0' "$evidence/registry-preflight.json" >/dev/null
           printf '%s' "$GH_TOKEN" | oras login --registry-config "$auth" --username "$GH_USER" --password-stdin ghcr.io
           oras cp --concurrency 1 --from-oci-layout --to-registry-config "$auth" "$QUALIFIED_LAYOUT@$digest" "$registry:$tag"
           gh api --method GET "$path" > "$auth_dir/package.json"
@@ -167,17 +184,22 @@ jobs:
           cp "$evidence"/{base-manifest.json,base-config.json,build-metadata.json} "$recovery/"
           python3 .github/scripts/postgres-i23/verify.py oci "$recovered" "$recovery" "$gosu"
           rm "$recovery"/{base-manifest.json,base-config.json,build-metadata.json}
-          python3 - "$evidence" <<'PY'
-          import hashlib, json, pathlib, sys
-          p=pathlib.Path(sys.argv[1]); d='sha256:d8e2aab6dc9d5c460381449931d54acaf88224ad10093bd1b83d809e47c5f7e1'
+          gh api --method GET "$path" > "$auth_dir/package-after.json"
+          jq -e --argjson id "$(jq -er '.id' "$evidence/package.json")" '.visibility=="private" and .id==$id' "$auth_dir/package-after.json" >/dev/null
+          python3 - "$evidence" "$digest" "$tag" <<'PY'
+          import hashlib, json, os, pathlib, sys
+          p=pathlib.Path(sys.argv[1]); d, tag = sys.argv[2:]
           q=json.loads((p/'qualification.json').read_text())
           i=json.loads((p/'oci-integrity.json').read_text())
           r=json.loads((p/'recovery'/'oci-integrity.json').read_text())
           assert q['manifest_digest']==d and q['high']==0 and q['critical']==0 and q['trivy_exit']==0
           assert i['manifest_digest']==r['manifest_digest']==d
           assert {k:v for k,v in i.items() if k!='index_digest'}=={k:v for k,v in r.items() if k!='index_digest'}
+          candidate=json.loads((p/'candidate.json').read_text())
+          assert candidate['manifest_digest']==d and candidate['tag']==tag
           package=json.loads((p/'package.json').read_text())
-          (p/'registry.json').write_text(json.dumps({'registry':'ghcr.io/samy-sosa/ovinoapp-devsecops-postgres','tag':'i23-d8e2aab6dc9d5c46','manifest_digest':d,'manifest_sha256':hashlib.sha256((p.parent/'registry-manifest.json').read_bytes()).hexdigest(),'package_id':package['id'],'visibility':package['visibility'],'recovery_verified':True},sort_keys=True)+'\n')
+          assert package['visibility']=='private'
+          (p/'registry.json').write_text(json.dumps({'registry':'ghcr.io/samy-sosa/ovinoapp-devsecops-postgres','tag':tag,'manifest_digest':d,'manifest_sha256':hashlib.sha256((p.parent/'registry-manifest.json').read_bytes()).hexdigest(),'package_id':package['id'],'visibility':package['visibility'],'recovery_verified':True,'candidate_sha256':hashlib.sha256((p/'candidate.json').read_bytes()).hexdigest(),'run_id':int(os.environ['GITHUB_RUN_ID']),'commit':os.environ['GITHUB_SHA']},sort_keys=True)+'\n')
           PY
       - name: Bound public-safe qualification evidence
         id: evidence

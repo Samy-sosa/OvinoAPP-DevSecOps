@@ -17,3 +17,5 @@
 !/.github/workflows/postgres-i24-operations.yml
 !/.github/scripts/postgres-i24/
 !/.github/scripts/postgres-i24/operate.sh
+
+!/.github/scripts/postgres-i24/custody.py

@@ -2,8 +2,10 @@
 set -Eeuo pipefail
 umask 077
 
-image=ghcr.io/samy-sosa/ovinoapp-devsecops-postgres@sha256:d8e2aab6dc9d5c460381449931d54acaf88224ad10093bd1b83d809e47c5f7e1
-config=sha256:dc590b0202620ae6565fc1e70da72c9d02c5c988d76d0814b761fd7021af7ab7
+[[ "${APPROVED_DIGEST:?}" =~ ^sha256:[0-9a-f]{64}$ && "${APPROVED_CONFIG:?}" =~ ^sha256:[0-9a-f]{64}$ ]]
+image="ghcr.io/samy-sosa/ovinoapp-devsecops-postgres@$APPROVED_DIGEST"
+config="$APPROVED_CONFIG"
+digest="$APPROVED_DIGEST"
 evidence="$RUNNER_TEMP/postgres-i24-evidence"
 work=$(mktemp -d "$RUNNER_TEMP/postgres-i24.XXXXXX")
 network="i24-${GITHUB_RUN_ID:?}"
@@ -30,8 +32,8 @@ stage=image
 docker pull --platform linux/amd64 "$image" >/dev/null
 inspect=$(docker image inspect "$image")
 jq -e --arg c "$config" '.[0].Id==($c|sub("^sha256:";"sha256:")) and .[0].Os=="linux" and .[0].Architecture=="amd64" and .[0].Config.User=="" and (.[0].Config.Env|any(.=="PG_VERSION=18.7"))' <<<"$inspect" >/dev/null
-jq -e --arg r "ghcr.io/samy-sosa/ovinoapp-devsecops-postgres@sha256:d8e2aab6dc9d5c460381449931d54acaf88224ad10093bd1b83d809e47c5f7e1" '.[0].RepoDigests|index($r)!=null' <<<"$inspect" >/dev/null
-printf '{"criterion":"02a","digest":"sha256:d8e2aab6dc9d5c460381449931d54acaf88224ad10093bd1b83d809e47c5f7e1","config":"sha256:dc590b0202620ae6565fc1e70da72c9d02c5c988d76d0814b761fd7021af7ab7","platform":"linux/amd64","result":"pass"}\n' > "$evidence/identity.json"
+jq -e --arg r "$image" '.[0].RepoDigests|index($r)!=null' <<<"$inspect" >/dev/null
+jq -n --arg digest "$digest" --arg config "$config" '{criterion:"02a",digest:$digest,config:$config,platform:"linux/amd64",result:"pass"}' > "$evidence/identity.json"
 
 stage=accounts-and-gosu
 probe="$work/root-only"
