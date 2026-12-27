@@ -1,0 +1,14 @@
+# Explicit publication allowlist.
+*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/AGENTS.md
+!/.github/
+!/.github/workflows/
+!/.github/workflows/postgres-i23.yml
+!/.github/scripts/
+!/.github/scripts/postgres-i23/
+!/.github/scripts/postgres-i23/Dockerfile
+!/.github/scripts/postgres-i23/qualify.sh
+!/.github/scripts/postgres-i23/verify.py
