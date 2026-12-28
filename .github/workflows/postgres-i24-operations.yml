@@ -111,7 +111,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh api users/Samy-sosa/packages/container/ovinoapp-devsecops-postgres > "$RUNNER_TEMP/package.json"
+          gh api --method GET -H 'X-GitHub-Api-Version: 2026-03-10' user/packages/container/ovinoapp-devsecops-postgres > "$RUNNER_TEMP/package.json"
           package_id=$(jq -er '.package_id' "$RUNNER_TEMP/qualification-evidence/registry.json")
           jq -e --argjson id "$package_id" '.visibility == "private" and .id==$id' "$RUNNER_TEMP/package.json" >/dev/null
       - name: Authenticate for the exact private GHCR package

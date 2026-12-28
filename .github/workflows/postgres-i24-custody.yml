@@ -22,6 +22,16 @@ on:
         required: true
         default: false
         type: boolean
+      access_only:
+        description: Check GHCR access only (no build or publication)
+        required: true
+        default: false
+        type: boolean
+      owner_absence_confirmed:
+        description: Confirm the namespace owner independently verified the exact package name is unused
+        required: true
+        default: false
+        type: boolean
       private_package_confirmed:
         description: Confirm the new GHCR package must remain private
         required: true
@@ -38,7 +48,7 @@ concurrency:
 jobs:
   qualify-and-custody:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ inputs.access_only && 5 || 30 }}
     permissions:
       contents: read
       packages: write
@@ -54,17 +64,24 @@ jobs:
           HISTORICAL_BASELINE_CONFIRMED: ${{ inputs.historical_baseline_confirmed }}
           PRIVATE_PACKAGE_CONFIRMED: ${{ inputs.private_package_confirmed }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          OWNER_ABSENCE_CONFIRMED: ${{ inputs.owner_absence_confirmed }}
+          ACCESS_ONLY: ${{ inputs.access_only }}
         run: |
           [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]]
           [[ "$APPROVED_SHA" =~ ^[0-9a-f]{40}$ && "$APPROVED_SHA" == "$GITHUB_SHA" ]]
-          [[ "$BUDGET_CONFIRMED" == true && "$PRIVATE_PACKAGE_CONFIRMED" == true && "$PROMOTION_CONFIRMED" == true && "$HISTORICAL_BASELINE_CONFIRMED" == true ]]
+          [[ "$BUDGET_CONFIRMED" == true && "$PRIVATE_PACKAGE_CONFIRMED" == true && "$OWNER_ABSENCE_CONFIRMED" == true ]]
+          if [[ "$ACCESS_ONLY" != true ]]; then
+            [[ "$PROMOTION_CONFIRMED" == true && "$HISTORICAL_BASELINE_CONFIRMED" == true ]]
+          fi
           [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        if: ${{ !inputs.access_only }}
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
           fetch-depth: 0
       - name: Bind the four qualification inputs to R2
+        if: ${{ !inputs.access_only }}
         env:
           SOURCE_SHA: 6dfec84376e2e092591149f4f4fba6589bcf20e6
         run: |
@@ -73,45 +90,31 @@ jobs:
           [[ "$(git rev-parse "$SOURCE_SHA:.github/scripts/postgres-i23/qualify.sh")" == "$(git hash-object .github/scripts/postgres-i23/qualify.sh)" ]]
           [[ "$(git rev-parse "$SOURCE_SHA:.github/scripts/postgres-i23/verify.py")" == "$(git hash-object .github/scripts/postgres-i23/verify.py)" ]]
           [[ "$(git rev-parse "$SOURCE_SHA:.github/workflows/postgres-i23.yml")" == "$(git hash-object .github/workflows/postgres-i23.yml)" ]]
-      - name: Build and qualify the candidate from pinned R2 inputs
-        id: qualify
-        run: timeout --kill-after=15s 25m bash .github/scripts/postgres-i23/qualify.sh
-      - name: Bind the qualified OCI manifest to Trivy and SBOM evidence
-        id: exact
-        run: |
-          set -euo pipefail
-          evidence="$RUNNER_TEMP/postgres-i23-evidence"
-          mapfile -t layouts < <(find "$RUNNER_TEMP" -maxdepth 4 -type f -path '*/oci/index.json' -printf '%h\n')
-          [[ ${#layouts[@]} -eq 1 ]]
-          digest=$(python3 .github/scripts/postgres-i24/custody.py bind "${layouts[0]}" "$evidence")
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          size=$(du -sb "$evidence" | cut -f1)
-          [[ "$size" -le 10485760 ]]
-          printf 'layout=%s\ndigest=%s\n' "${layouts[0]}" "$digest" >> "$GITHUB_OUTPUT"
-          jq '{manifest_digest,config_digest,historical_r2_match,exact_reproducibility}' "$evidence/candidate.json"
-      - name: Install pinned and attested ORAS
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          archive="$RUNNER_TEMP/oras_1.5.0_linux_amd64.tar.gz"
-          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 120 \
-            --output "$archive" https://github.com/oras-project/oras/releases/download/v1.5.0/oras_1.5.0_linux_amd64.tar.gz
-          printf '%s  %s\n' a3f9600ede822fa0eacc1160cb27243c1253f62cf2ddada7bebe203c551e6bb6 "$archive" | sha256sum -c -
-          gh attestation verify "$archive" --repo oras-project/oras
-          tar -xzf "$archive" -C "$RUNNER_TEMP" oras
-          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - name: Verify new-package privacy policy and effective registry write access
+        timeout-minutes: 3
         env:
+          OWNER_TYPE: ${{ github.event.repository.owner.type }}
           GH_TOKEN: ${{ github.token }}
           GH_USER: ${{ github.actor }}
         run: |
           set -euo pipefail
           umask 077
+          [[ "$GITHUB_REPOSITORY" == "Samy-sosa/OvinoAPP-DevSecOps" && "$OWNER_TYPE" == User ]]
           package=ovinoapp-devsecops-postgres
-          gh api --paginate --slurp 'users/Samy-sosa/packages?package_type=container&per_page=100' > "$RUNNER_TEMP/packages.json"
-          jq -e --arg n "$package" 'type=="array" and length>0 and all(.[]; type=="array") and ([.[][] | select((.name|ascii_downcase)==($n|ascii_downcase))]|length==0)' "$RUNNER_TEMP/packages.json" >/dev/null
-          echo 'Package name absent from accessible inventory; first GHCR publication defaults to private.'
+          # The installation token sees only accessible packages; owner confirmation is mandatory.
+          gh api --method GET --paginate --slurp -H 'X-GitHub-Api-Version: 2026-03-10' 'user/packages?package_type=container&per_page=100' > "$RUNNER_TEMP/packages.json"
+          jq -e --arg n "$package" 'type=="array" and length>0 and all(.[]; type=="array") and all(.[][]; (.owner.login|ascii_downcase)=="samy-sosa") and ([.[][] | select((.name|ascii_downcase)==($n|ascii_downcase))]|length==0)' "$RUNNER_TEMP/packages.json" >/dev/null
+          # 404 alone is ambiguous. Require successful inventory and independent owner confirmation.
+          if gh api --method GET --include -H 'X-GitHub-Api-Version: 2026-03-10' "user/packages/container/$package" > "$RUNNER_TEMP/package-response.txt"; then
+            echo 'Target package already accessible; first-publication gate blocked.'
+            exit 1
+          fi
+          if ! grep -Eq '^HTTP/[0-9.]+ 404([[:space:]]|$)' "$RUNNER_TEMP/package-response.txt"; then
+            echo 'Target lookup failed with an unexpected response; access gate blocked.'
+            exit 1
+          fi
+          echo 'Inventory HTTP 200; target HTTP 404; absence confirmed separately by namespace owner.'
+          echo 'First publication defaults to private; actual visibility requires post-publication verification.'
           # Prove push authorization without uploading any image bytes or publishing a manifest.
           python3 - <<'PY'
           import base64, json, os, pathlib, urllib.request, urllib.parse
@@ -144,9 +147,42 @@ jobs:
                   raise SystemExit("GHCR empty upload cancellation not confirmed")
           print("GHCR write authorization verified; empty upload cancelled; no image bytes sent")
           evidence = pathlib.Path(os.environ["RUNNER_TEMP"])/"postgres-i23-evidence"
+          evidence.mkdir(parents=True, exist_ok=True)
           (evidence/"registry-preflight.json").write_text(json.dumps({"new_package_inventory_check":True,"initial_visibility_policy":"private","empty_upload_http":202,"cancel_http":204,"image_bytes_sent":0})+"\n")
           PY
+      - name: Install pinned and attested ORAS
+        if: ${{ !inputs.access_only }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/oras_1.5.0_linux_amd64.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 120 \
+            --output "$archive" https://github.com/oras-project/oras/releases/download/v1.5.0/oras_1.5.0_linux_amd64.tar.gz
+          printf '%s  %s\n' a3f9600ede822fa0eacc1160cb27243c1253f62cf2ddada7bebe203c551e6bb6 "$archive" | sha256sum -c -
+          gh attestation verify "$archive" --repo oras-project/oras
+          tar -xzf "$archive" -C "$RUNNER_TEMP" oras
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Build and qualify the candidate from pinned R2 inputs
+        if: ${{ !inputs.access_only }}
+        id: qualify
+        run: timeout --kill-after=15s 25m bash .github/scripts/postgres-i23/qualify.sh
+      - name: Bind the qualified OCI manifest to Trivy and SBOM evidence
+        if: ${{ !inputs.access_only }}
+        id: exact
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/postgres-i23-evidence"
+          mapfile -t layouts < <(find "$RUNNER_TEMP" -maxdepth 4 -type f -path '*/oci/index.json' -printf '%h\n')
+          [[ ${#layouts[@]} -eq 1 ]]
+          digest=$(python3 .github/scripts/postgres-i24/custody.py bind "${layouts[0]}" "$evidence")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          size=$(du -sb "$evidence" | cut -f1)
+          [[ "$size" -le 10485760 ]]
+          printf 'layout=%s\ndigest=%s\n' "${layouts[0]}" "$digest" >> "$GITHUB_OUTPUT"
+          jq '{manifest_digest,config_digest,historical_r2_match,exact_reproducibility}' "$evidence/candidate.json"
       - name: Publish exact qualified manifest and recover it for verification
+        if: ${{ !inputs.access_only }}
         id: publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -156,7 +192,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          path="users/Samy-sosa/packages/container/ovinoapp-devsecops-postgres"
+          path="user/packages/container/ovinoapp-devsecops-postgres"
           auth_dir=$(mktemp -d "$RUNNER_TEMP/registry-auth.XXXXXX")
           trap 'rm -rf "$auth_dir"' EXIT
           auth="$auth_dir/config.json"
@@ -168,8 +204,8 @@ jobs:
           jq -e '.new_package_inventory_check==true and .initial_visibility_policy=="private" and .empty_upload_http==202 and .cancel_http==204 and .image_bytes_sent==0' "$evidence/registry-preflight.json" >/dev/null
           printf '%s' "$GH_TOKEN" | oras login --registry-config "$auth" --username "$GH_USER" --password-stdin ghcr.io
           oras cp --concurrency 1 --from-oci-layout --to-registry-config "$auth" "$QUALIFIED_LAYOUT@$digest" "$registry:$tag"
-          gh api --method GET "$path" > "$auth_dir/package.json"
-          jq -e '.visibility == "private" and (.name|ascii_downcase)=="ovinoapp-devsecops-postgres"' "$auth_dir/package.json" >/dev/null
+          gh api --method GET -H 'X-GitHub-Api-Version: 2026-03-10' "$path" > "$auth_dir/package.json"
+          jq -e '.visibility == "private" and (.owner.login|ascii_downcase)=="samy-sosa" and .package_type=="container" and (.name|ascii_downcase)=="ovinoapp-devsecops-postgres"' "$auth_dir/package.json" >/dev/null
           jq '{id,name,visibility,package_type}' "$auth_dir/package.json" > "$evidence/package.json"
           oras manifest fetch --registry-config "$auth" --output "$RUNNER_TEMP/registry-manifest.json" "$registry@$digest"
           oras manifest fetch --registry-config "$auth" --output "$RUNNER_TEMP/registry-tag.json" "$registry:$tag"
@@ -184,7 +220,7 @@ jobs:
           cp "$evidence"/{base-manifest.json,base-config.json,build-metadata.json} "$recovery/"
           python3 .github/scripts/postgres-i23/verify.py oci "$recovered" "$recovery" "$gosu"
           rm "$recovery"/{base-manifest.json,base-config.json,build-metadata.json}
-          gh api --method GET "$path" > "$auth_dir/package-after.json"
+          gh api --method GET -H 'X-GitHub-Api-Version: 2026-03-10' "$path" > "$auth_dir/package-after.json"
           jq -e --argjson id "$(jq -er '.id' "$evidence/package.json")" '.visibility=="private" and .id==$id' "$auth_dir/package-after.json" >/dev/null
           python3 - "$evidence" "$digest" "$tag" <<'PY'
           import hashlib, json, os, pathlib, sys
@@ -203,7 +239,7 @@ jobs:
           PY
       - name: Bound public-safe qualification evidence
         id: evidence
-        if: (success() || failure()) && (steps.qualify.outcome == 'success' || steps.qualify.outcome == 'failure')
+        if: inputs.access_only == false && (success() || failure()) && (steps.qualify.outcome == 'success' || steps.qualify.outcome == 'failure')
         run: |
           set -euo pipefail
           evidence="$RUNNER_TEMP/postgres-i23-evidence"
@@ -211,7 +247,7 @@ jobs:
           size=$(du -sb "$evidence" | cut -f1)
           [[ "$size" -le 10485760 ]]
       - name: Upload public-safe evidence
-        if: (success() || failure()) && steps.evidence.outcome == 'success'
+        if: inputs.access_only == false && (success() || failure()) && steps.evidence.outcome == 'success'
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: postgres-i23-${{ github.run_id }}
